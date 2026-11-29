@@ -1,7 +1,4 @@
 outbox/
-logs/
-.run.lock/
 *.zip
-etsy.json
-published.json
 __pycache__/
+*.tmp

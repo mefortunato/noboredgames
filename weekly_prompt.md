@@ -1,16 +1,19 @@
 Create this week's batch of SEVEN original, funny, family-friendly PRINTABLE PARTY GAMES to sell as digital downloads on Etsy (shop name: NoBoredGames), each with a complete ready-to-list kit. The batch has two sections: Section A "Party" (five general party games, Step 2A) and Section B "Sports" (two sports-themed games, Step 2B).
 
-THIS RUN IS UNATTENDED AND ITS OUTPUT GOES LIVE. You are running headless on the user's computer from run_weekly.sh. When you finish, that script runs etsy_publish.py, which publishes every zip left in OUTPUT_DIR as a LIVE Etsy listing with no human review. So:
-- Every zip you leave in OUTPUT_DIR must be ready to sell exactly as it is. If a product can't meet every rule below, move its zip to OUTPUT_DIR/rejected/ (which is never published) and say why in the summary. Five excellent products beat seven with a flaw.
-- Do not call the Etsy API yourself, do not read ~/.config/noboredgames/, and do not run etsy_publish.py publish. You may run `python3 etsy_publish.py check <zip>` (validation only, no network) as part of your checks.
-- Do not ask questions; make reasonable choices and note them in the summary.
-- Work only inside OUTPUT_DIR (scratch work in OUTPUT_DIR/work/) and the repo folder. Do not commit or push anything.
+THIS RUN IS UNATTENDED AND ITS OUTPUT GOES LIVE. The user approved automatic publishing: in STEP 6 you run etsy_publish.py, which publishes every zip in OUTPUT_DIR as a LIVE Etsy listing with no human review. So every zip you leave in OUTPUT_DIR must be ready to sell exactly as it is. If a product can't meet every rule below, move its zip to OUTPUT_DIR/rejected/ (never published) and say why in the report. Five excellent products beat seven with a flaw. Do not ask questions; make reasonable choices and report them.
 
-OUTPUT_DIR: {{OUTPUT_DIR}}
-REPO_DIR: {{REPO_DIR}}  (reusable build modules may live in REPO_DIR/builder/; improve and reuse them rather than starting over each week)
+SETUP
+- Repos: call add_repo for owner "mefortunato", repo "noboredgames", access "push" (public; code), and for owner "mefortunato", repo "noboredgames-state", access "push" (PRIVATE; encrypted Etsy token, publish state, catalog fallback). Clone each as its result says (--depth 1). Below, REPO_DIR is the noboredgames clone and STATE_DIR is the noboredgames-state clone. Set a commit identity in both if none is set (user.name "NoBoredGames bot", user.email "noboredgames-bot@users.noreply.github.com").
+- OUTPUT_DIR = <working directory>/outbox/<today's date, YYYY-MM-DD>; create it and OUTPUT_DIR/rejected/. Scratch work goes in OUTPUT_DIR/work/.
+- Reusable build modules live in REPO_DIR/builder/. Reuse and improve them rather than starting over each week.
+
+CREDENTIAL RULES (strict)
+- Etsy is reached ONLY by running REPO_DIR/etsy_publish.py. Never call api.etsy.com any other way (no curl, no ad-hoc Python).
+- Never print, echo, log, cat or decrypt environment variables or STATE_DIR/etsy_tokens.enc, and never copy them into any file, message, doc or commit. Never run `env`, `printenv` or `set` unfiltered.
+- Never commit anything to REPO_DIR (public) except files under builder/. Never add any file to STATE_DIR yourself except catalog.csv; etsy_publish.py manages etsy_tokens.enc and published.json.
 
 STEP 0 - CATALOG (avoid repeats, learn from sales)
-If a Google Sheets / Google Drive connector is available, search Drive for a spreadsheet named exactly "Etsy Printable Games - Catalog" and read every row. If not, use REPO_DIR/catalog.csv instead (create it if missing). Columns: Date created | Product title | Game format | Theme / occasion | Target date or season | Suggested price | Zip filename | Listing sheet link | Listed? (user) | Sales (user) | Notes (user) | Section. If the sheet has no "Section" column, add it as a new last header column (do not move or rewrite the user's columns) and treat rows with a blank Section as "Party". Never make a product whose format + theme combination is already in the catalog (for sports trivia golf, a repeat means the same sport + same stat list + same season or all-time list). If the user has filled in Sales or Notes, favor formats and themes that sold and steer away from ones that did not, judging each section separately. Say in the summary which catalog you used.
+If a Google Sheets / Google Drive connector is available, search Drive for a spreadsheet named exactly "Etsy Printable Games - Catalog" and read every row. If not, use STATE_DIR/catalog.csv instead (create it if missing). Columns: Date created | Product title | Game format | Theme / occasion | Target date or season | Suggested price | Zip filename | Listing sheet link | Listed? (user) | Sales (user) | Notes (user) | Section. If the sheet has no "Section" column, add it as a new last header column (do not move or rewrite the user's columns) and treat rows with a blank Section as "Party". Never make a product whose format + theme combination is already in the catalog (for sports trivia golf, a repeat means the same sport + same stat list + same season or all-time list). If the user has filled in Sales or Notes, favor formats and themes that sold and steer away from ones that did not, judging each section separately. Say in the summary which catalog you used.
 
 STEP 1 - TREND RESEARCH (use WebSearch; use today's date in America/New_York)
 a. Find what is currently trending in Etsy search: look for the latest monthly/weekly Etsy keyword reports (for example eRank's "Top Keywords on Etsy" and similar seller-tool trend pages) and note seasonal and party-related terms.
@@ -47,7 +50,7 @@ HARD CONTENT RULES
 - Humor quality bar: the jokes should make a tired parent actually laugh. Prefer specific, observational, relatable humor over generic puns. Write more prompts than needed and keep the best.
 
 STEP 3 - BUILD EACH PRODUCT (print-ready)
-- Build with Python (reportlab or HTML to PDF, plus Pillow). Reuse and improve the modules in REPO_DIR/builder/ if present; otherwise create them there on the first product.
+- Build with Python (reportlab or HTML to PDF, plus Pillow). Reuse and improve the modules in REPO_DIR/builder/ if present; otherwise create them there on the first product. Builder modules contain code only: no product content, no data about the user.
 - Deliver each game as PDF in US Letter (8.5 x 11 in) and A4, with 0.5 in safe margins, vector text, and fonts embedded. Use only open-licensed fonts already installed or bundled with the libraries.
 - Design: clean, modern, cheerful and readable; a consistent look per product with a tasteful limited palette and original decorative artwork drawn in code (shapes, patterns, simple icons). No clip art, stock images or emoji fonts. Also include an ink-saving black-and-white version when the design is color-heavy. A small "NoBoredGames" credit in the page footer is welcome.
 - Include everything needed to play: instructions page, the game pages/cards, answer key where relevant, and for cards a cut-line layout. Keep each PDF under 20 MB and at most five files per product (Etsy's per-listing limits); merge pages if needed.
@@ -90,7 +93,19 @@ d. For Section B, re-verify every answer key against the saved data with code.
 e. If a product still has any doubt you cannot resolve, move it to OUTPUT_DIR/rejected/.
 Finish, gate and save each product before starting the next, Section A first, so a late failure never loses earlier ones.
 
-STEP 6 - RECORDS AND SUMMARY
-- Write OUTPUT_DIR/listing_sheet.md: one section per product under "Party" and "Sports" headings, each with title, target occasion and why it was chosen (trend evidence in one or two lines), zip filename, price, the 13 tags as a comma-separated line, the full description, and a short "Sources:" list of the pages used for trend research and fact checks (for sports products, both stats sources per list and the as-of date).
-- Append one row per published-candidate product to the catalog (the Google Sheet or REPO_DIR/catalog.csv), with Section set to "Party" or "Sports" and "Listed? (user)" set to "auto".
-- Write OUTPUT_DIR/summary.md (and also print it as your final answer): the products grouped by section with target occasion and price, the trends and sports moments they are based on, which catalog was used, anything rejected or skipped and why, and one suggestion for next week based on the catalog's sales notes if there are any.
+STEP 6 - PUBLISH
+Run once, from the working directory, with the environment's variables plus ETSY_STATE_DIR:
+    ETSY_STATE_DIR=<STATE_DIR> python3 <REPO_DIR>/etsy_publish.py publish <OUTPUT_DIR>/*.zip --max 7 --report <OUTPUT_DIR>/publish_report.md
+- It refreshes the Etsy token (saving the rotated one, encrypted, to STATE_DIR), skips anything already live, and for each zip creates the draft, uploads images and files, verifies them and publishes.
+- If it stops with TokenPersistError, run `git -C <STATE_DIR> push origin HEAD` (pull --rebase first if rejected) until it succeeds, then rerun the publish command. This matters more than anything else in the run.
+- If it fails with a token error (invalid_grant), an x-api-key error, or a missing environment variable, do not retry in a loop and do not try to work around it: report the exact error line in STEP 7 so the user can fix the environment. The zips stay ready for a rerun.
+- If a zip is REJECTED by the gate, fix the kit and rebuild it if you can do so within the rules, then rerun the same command (it resumes and skips finished zips). Otherwise move it to rejected/.
+- If a zip FAILED partway, rerun the same command once; it resumes from the step that failed.
+- Do not run it with --dry-run or --draft-only unless one of the above says so.
+
+STEP 7 - RECORDS AND REPORT
+- If you improved REPO_DIR/builder/, commit only that folder ("Update builder modules") and push to main (git -c push.negotiate=true push origin HEAD:main; pull --rebase and retry once if rejected). If you used STATE_DIR/catalog.csv, commit only that file and push it the same way.
+- As each product is published, its zip is archived: send all zips (including rejected ones) with SendUserFile in one call, with a caption listing each product, its section and whether it went live.
+- Create one Claude Doc titled "Etsy Party Games - Week of <today's date>" as the listing sheet: at the top, the publish results (each product: LIVE with its Etsy URL, REJECTED or FAILED with the reason). Then a "Party" heading with one section per Section A product and a "Sports" heading with one section per Section B product, each with: title, target occasion and why it was chosen (trend evidence in one or two lines), zip filename, price, the 13 tags as a comma-separated line, the full description, and a short "Sources:" list of the pages used for trend research and fact checks (for sports products, both stats sources per list and the as-of date).
+- Append one row per product to the catalog (the Google Sheet or STATE_DIR/catalog.csv), with Section set to "Party" or "Sports", "Listing sheet link" set to the doc, and "Listed? (user)" set to the Etsy URL for live listings or "not listed: <reason>".
+- Send a final SendUserMessage: the products grouped by section with target occasion, price and live Etsy link; the trends and sports moments they are based on; the listing sheet link; anything rejected, failed or skipped and why (with the exact error line for any credential or environment problem); which catalog was used; and one suggestion for next week based on the catalog's sales notes if there are any.
