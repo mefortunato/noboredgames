@@ -22,7 +22,7 @@ Scheduled task "Etsy printable party games (weekly batch)"  (prompt = weekly_pro
 
 ## Setup (one time)
 
-1. **Get a refresh token.** Do an Etsy OAuth login (scopes `listings_r listings_w shops_r`) with a login used only for the cloud, and note today's date.
+1. **Get a refresh token.** On your own computer, run `python3 etsy_login.py` (see [Etsy OAuth login](#etsy-oauth-login)). It prints `ETSY_REFRESH_TOKEN` and `ETSY_REFRESH_TOKEN_ISSUED`.
 2. **Create the cloud environment.** At claude.ai/code, open the environment selector and choose **Add environment**. Name it `NoBoredGames Etsy`.
    - **Network access:** Trusted. `api.etsy.com` is reachable through the network secret below.
    - **Environment variables:**
@@ -45,6 +45,20 @@ Scheduled task "Etsy printable party games (weekly batch)"  (prompt = weekly_pro
    ```
    Put the taxonomy id into `ETSY_TAXONOMY_ID`.
 5. **Create the scheduled task in Claude Code** (claude.ai/code → Scheduled, not a chat scheduled task): name "Etsy printable party games (weekly batch)", environment `NoBoredGames Etsy`, repository `mefortunato/noboredgames`, weekly on Thursday at 10:43 PM America/New_York, prompt = this repo's `weekly_prompt.md`. Add the Claude Docs, Google Drive and Google Sheets connectors. Without Drive and Sheets, the run skips the catalog step and says so in the report. Then pause any older copy of the task.
+
+## Etsy OAuth login
+
+`etsy_login.py` does Etsy's OAuth 2.0 login with PKCE, using the scopes `listings_r listings_w shops_r`. Run it on your own computer, not in the cloud task. Use it for first setup and whenever the token gets old (the run warns from day 80):
+
+1. At etsy.com/developers/your-apps, open your app and make sure it has a **callback URL** registered. Any URL works, for example `https://localhost:3003/oauth/redirect`, because you only copy the address the browser lands on.
+2. Download and run the helper:
+   ```
+   curl -O https://raw.githubusercontent.com/mefortunato/noboredgames/main/etsy_login.py
+   python3 etsy_login.py
+   ```
+   Enter the keystring, the shared secret (input is hidden) and that callback URL exactly as registered.
+3. The helper opens Etsy's consent page. Sign in as the shop owner and click **Allow access**. The browser then goes to the callback URL, and the page may not load. Copy the whole address from the address bar and paste it into the helper within a few minutes, because the code expires quickly.
+4. The helper confirms the account (`user_id`, `shop_id`) and prints `ETSY_REFRESH_TOKEN=...` and `ETSY_REFRESH_TOKEN_ISSUED=<today>`. Put both into the `NoBoredGames Etsy` environment variables, replacing the old values. Don't paste them into a chat. Starting a new session picks them up.
 
 ## Test token rotation
 
@@ -83,6 +97,7 @@ A token error (`invalid_grant`) means the refresh token expired (90 days) or was
 |---|---|
 | `weekly_prompt.md` | The scheduled task's prompt (kept in sync with the task) |
 | `etsy_publish.py` | The publisher (standard library only). Subcommands: `publish`, `check`, `whoami`, `taxonomy`, `token-test` |
+| `etsy_login.py` | One-time OAuth login (PKCE) that prints a new refresh token and its date. Run it locally |
 | `builder/` | Reusable PDF and image build modules. The weekly run creates and improves these |
 | `tests/` | A mock Etsy API, a sample-zip maker, and `run_mock_tests.py` |
 

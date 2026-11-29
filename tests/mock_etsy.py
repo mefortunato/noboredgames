@@ -89,6 +89,12 @@ class H(BaseHTTPRequestHandler):
             f = {k: v[0] for k, v in urllib.parse.parse_qs(raw.decode()).items()}
             if self.headers.get("x-api-key") != KEY:
                 return self.send(403, {"error": "invalid_api_key", "error_description": "Invalid API key"})
+            if f.get("grant_type") == "authorization_code":  # etsy_login.py; the mock code is "testcode"
+                if f.get("code") != "testcode" or not 43 <= len(f.get("code_verifier", "")) <= 128:
+                    return self.send(400, {"error": "invalid_grant"})
+                state["valid_refresh"].append("u1.login0")
+                return self.send(200, {"access_token": state["token"], "refresh_token": "u1.login0",
+                                       "expires_in": 3600, "token_type": "Bearer", "scope": "listings_r"})
             if f.get("client_id") != "testkey" or f.get("refresh_token") not in state["valid_refresh"]:
                 return self.send(400, {"error": "invalid_grant",
                                        "error_description": "Refresh token is invalid or expired"})
