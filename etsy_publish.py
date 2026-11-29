@@ -287,6 +287,8 @@ class Etsy:
         # refresh again (an access token lasts an hour), never saved or printed.
         self._returned_refresh: str | None = None
         self.refreshes = 0
+        # Scopes Etsy says the access token has (from the refresh response), or None if not reported.
+        self.granted_scopes: set[str] | None = None
 
     # ---- auth
     def refresh(self, refresh_token: str | None = None) -> dict:
@@ -324,6 +326,8 @@ class Etsy:
         self.refreshes += 1
         self.access_token = tok["access_token"]
         self.expires_at = time.time() + int(tok.get("expires_in", 3600))
+        if tok.get("scope"):
+            self.granted_scopes = set(str(tok["scope"]).split())
         new = tok.get("refresh_token")
         changed = bool(new) and new != rt
         if changed:
@@ -372,11 +376,7 @@ class Etsy:
             except urllib.error.HTTPError as e:
                 body = e.read().decode("utf-8", "replace")
                 if e.code in (401, 403) and "scope" in body.lower():
-                    m = re.search(r"scope:?\s*([a-z_]+)", body)
-                    raise AuthError(f"{what}: the Etsy token lacks a required OAuth scope"
-                                    f"{' (' + m.group(1) + ')' if m else ''}. Run etsy_login.py on your computer "
-                                    "for a fresh login (it asks for listings_r listings_w shops_r) and update "
-                                    "ETSY_REFRESH_TOKEN and ETSY_REFRESH_TOKEN_ISSUED.")
+                    raise AuthError(self._scope_error(what, body))
                 if e.code == 401 and not refreshed:
                     refreshed = True
                     self.access_token = None
@@ -402,6 +402,31 @@ class Etsy:
         raise EtsyError(0, "too many retries", what)
 
     # ---- endpoints
+    def _scope_error(self, what: str, body: str) -> str:
+        """Explain a 401/403 that mentions a scope. Etsy sends "Access token is required for this
+        request (requires scope: X)" both when the token lacks X and when no usable token arrived
+        at all (missing, stripped by a proxy, or garbage), so compare with the scopes Etsy granted."""
+        m = re.search(r"scope:?\s*([a-z_]+)", body)
+        need = m.group(1) if m else None
+        granted = self.granted_scopes
+        relogin = ("Run etsy_login.py on your computer for a fresh login (it asks for listings_r "
+                   "listings_w shops_r) and update ETSY_REFRESH_TOKEN and ETSY_REFRESH_TOKEN_ISSUED.")
+        if need and granted is not None and need in granted:
+            return (f"{what}: Etsy rejected the request saying it needs an access token with scope {need}, "
+                    f"but the token refresh reported this token has that scope ({' '.join(sorted(granted))}). "
+                    "So the access token is most likely not reaching Etsy: something between this machine "
+                    "and api.etsy.com (for example a proxy or a connected Etsy service that sets its own "
+                    "Authorization header) is dropping or replacing the 'Authorization: Bearer' header. "
+                    "A fresh login will not fix this. Etsy's reply: " + body.strip()[:200])
+        if need and granted is not None:
+            return (f"{what}: the Etsy token lacks the OAuth scope {need} (it has: "
+                    f"{' '.join(sorted(granted)) or 'none'}). " + relogin)
+        return (f"{what}: Etsy says this request needs an access token"
+                f"{' with scope ' + need if need else ''}. Either the token lacks that scope, or the token "
+                "is not reaching Etsy (a proxy or connected service dropping or replacing the "
+                "'Authorization' header). Etsy did not report the token's scopes, so the script can't tell "
+                "which. If you just logged in with etsy_login.py, suspect the header. Otherwise: " + relogin)
+
     def me(self):
         return self.request("GET", "/users/me", what="getMe", mutating=False)
 

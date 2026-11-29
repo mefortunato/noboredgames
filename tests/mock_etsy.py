@@ -10,6 +10,10 @@ The initial refresh token is u1.refresh0; anything never issued gets invalid_gra
 
 Fault injection (env): MOCK_FAIL_FILE_UPLOADS=N makes the first N file uploads return 400;
 MOCK_EXPIRE_FIRST=1 rejects the first authed call with 401.
+MOCK_NO_SHOPS_R=1: the token lacks shops_r (refresh reports it; users/me and listings get Etsy's 401).
+MOCK_STRIP_AUTH=1: the refresh grants every scope, but every application call gets that same 401,
+as if a proxy dropped the Authorization header. MOCK_SCOPE overrides the scope the refresh reports
+(empty: none reported).
 
 Test helpers (no auth): GET /_mock/state; POST /_mock/seed with JSON
 {"title", "state": "draft"|"active", "images": n, "files": ["name.pdf", ...], "type"} creates a
@@ -105,8 +109,10 @@ class H(BaseHTTPRequestHandler):
                 state["valid_refresh"] = [state["refresh"]]  # the used one is revoked
             else:
                 state["valid_refresh"].append(state["refresh"])
+            scope = os.environ.get("MOCK_SCOPE", "listings_r listings_w"
+                                   + ("" if os.environ.get("MOCK_NO_SHOPS_R") == "1" else " shops_r"))
             return self.send(200, {"access_token": state["token"], "refresh_token": state["refresh"],
-                                   "expires_in": 3600, "token_type": "Bearer"})
+                                   "expires_in": 3600, "token_type": "Bearer", "scope": scope})
         if p == "/_mock/state":
             return self.send(200, {k: v for k, v in state.items()})
         if p == "/_mock/seed" and method == "POST":
@@ -122,9 +128,12 @@ class H(BaseHTTPRequestHandler):
                           for i, n in enumerate(d.get("files", []))],
                 "url": f"https://www.etsy.com/listing/{lid}/mock"}
             return self.send(201, {"listing_id": lid})
+        A = "/v3/application"
+        if os.environ.get("MOCK_STRIP_AUTH") == "1" and p.startswith(A):
+            # Like a proxy that drops Authorization: real Etsy answers as if no token came.
+            return self.send(401, {"error": "Access token is required for this request (requires scope: shops_r)."})
         if not self.authed():
             return
-        A = "/v3/application"
         if os.environ.get("MOCK_NO_SHOPS_R") == "1" and (p == A + "/users/me" or p.endswith("/listings")):
             return self.send(401, {"error": "Access token is required for this request (requires scope: shops_r)."})
         if p == A + "/users/me":
