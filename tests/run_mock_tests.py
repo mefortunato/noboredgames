@@ -214,6 +214,19 @@ def main():
           and "invalid_grant" in out, out)
     m.stop()
 
+    # 8. token missing an OAuth scope: clear error, no traceback, report written
+    d = scenario("token missing an OAuth scope")
+    m = Mock(MOCK_NO_SHOPS_R="1")
+    make_zip(d, "2026-12-03_winter-bingo.zip")
+    rc, out = run(m, "whoami")
+    check("whoami: clear scope error, no traceback", rc == 2 and "lacks a required OAuth scope (shops_r)" in out
+          and "Traceback" not in out, out)
+    rc, out = run(m, "publish", str(d / "2026-12-03_winter-bingo.zip"), "--report", str(d / "r.md"))
+    check("publish: exit 2 with the scope error in the report", rc == 2 and "etsy_login.py" in
+          (d / "r.md").read_text() and "Traceback" not in out, out)
+    check("only one token refresh (no pointless re-refresh)", m.state()["n_refresh"] == 2, m.state()["n_refresh"])
+    m.stop()
+
     print(f"\n{'ALL PASSED' if not FAILS else f'{len(FAILS)} FAILED: ' + ', '.join(FAILS)}")
     return 1 if FAILS else 0
 

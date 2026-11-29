@@ -371,6 +371,12 @@ class Etsy:
                 return json.loads(raw) if raw else {}
             except urllib.error.HTTPError as e:
                 body = e.read().decode("utf-8", "replace")
+                if e.code in (401, 403) and "scope" in body.lower():
+                    m = re.search(r"scope:?\s*([a-z_]+)", body)
+                    raise AuthError(f"{what}: the Etsy token lacks a required OAuth scope"
+                                    f"{' (' + m.group(1) + ')' if m else ''}. Run etsy_login.py on your computer "
+                                    "for a fresh login (it asks for listings_r listings_w shops_r) and update "
+                                    "ETSY_REFRESH_TOKEN and ETSY_REFRESH_TOKEN_ISSUED.")
                 if e.code == 401 and not refreshed:
                     refreshed = True
                     self.access_token = None
@@ -655,7 +661,7 @@ def cmd_publish(args) -> int:
         if not args.dry_run:
             api.refresh()  # the one refresh for this run
         shop = ShopIndex(None if args.dry_run else api)
-    except AuthError as e:
+    except (AuthError, EtsyError) as e:
         log(f"ERROR: {e}")
         write_report(results, args.report, error=str(e))
         return 2
@@ -809,7 +815,7 @@ def main() -> int:
     args = ap.parse_args()
     try:
         rc = args.fn(args)
-    except AuthError as e:
+    except (AuthError, EtsyError) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         rc = 2
     return rc

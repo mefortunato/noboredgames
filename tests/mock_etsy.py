@@ -125,6 +125,8 @@ class H(BaseHTTPRequestHandler):
         if not self.authed():
             return
         A = "/v3/application"
+        if os.environ.get("MOCK_NO_SHOPS_R") == "1" and (p == A + "/users/me" or p.endswith("/listings")):
+            return self.send(401, {"error": "Access token is required for this request (requires scope: shops_r)."})
         if p == A + "/users/me":
             return self.send(200, {"user_id": 1, "shop_id": 42})
         m = re.fullmatch(A + r"/shops/42/listings", p)
