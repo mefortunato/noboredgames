@@ -1,0 +1,8 @@
+{
+  "keystring": "YOUR_APP_KEYSTRING",
+  "shared_secret": "YOUR_APP_SHARED_SECRET",
+  "shop_id": 12345678,
+  "refresh_token": "12345678.YOUR_REFRESH_TOKEN",
+  "taxonomy_id": null,
+  "return_policy_id": null
+}
