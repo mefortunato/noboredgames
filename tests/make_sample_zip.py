@@ -1,4 +1,5 @@
-"""Build a small valid listing zip for testing: python3 tests/make_sample_zip.py out.zip [--sports] [--bad]"""
+"""Build a small valid listing zip for testing:
+python3 tests/make_sample_zip.py out.zip [--sports] [--bad] [--title "Some Title"]"""
 import json
 import sys
 import zipfile
@@ -18,6 +19,8 @@ title = "Winter Bingo Printable Family Game Night, Holiday Party Game for Kids a
 tags = ["winter bingo", "holiday party game", "family game night", "printable bingo", "kids party game",
         "christmas bingo", "winter party", "classroom game", "office party game", "instant download",
         "bingo cards", "party printable", "new year game"]
+if "--title" in sys.argv:
+    title = sys.argv[sys.argv.index("--title") + 1]
 if bad:
     title = "NFL Trivia Golf"  # trademark in a sports title
     tags = tags[:12]

@@ -3,9 +3,19 @@
 Run: python3 tests/mock_etsy.py 8765
 Then: ETSY_API_BASE=http://127.0.0.1:8765 python3 etsy_publish.py ...
 
+Token behaviour (env): every refresh returns a NEW refresh token, like Etsy.
+  MOCK_ROTATE_STRICT=0 (default): every refresh token ever issued keeps working.
+  MOCK_ROTATE_STRICT=1: only the newest refresh token works; using one revokes it (a strict server).
+The initial refresh token is u1.refresh0; anything never issued gets invalid_grant.
+
 Fault injection (env): MOCK_FAIL_FILE_UPLOADS=N makes the first N file uploads return 400;
 MOCK_EXPIRE_FIRST=1 rejects the first authed call with 401.
+
+Test helpers (no auth): GET /_mock/state; POST /_mock/seed with JSON
+{"title", "state": "draft"|"active", "images": n, "files": ["name.pdf", ...], "type"} creates a
+listing directly (e.g. a half-uploaded draft) and returns its id.
 """
+import html
 import json
 import os
 import re
@@ -14,7 +24,10 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KEY = "testkey:testsecret"
-state = {"token": "u1.access0", "refresh": "u1.refresh0", "n_refresh": 0, "next_id": 1000,
+STRICT = os.environ.get("MOCK_ROTATE_STRICT", "0") == "1"
+STATES = {"active", "inactive", "sold_out", "draft", "expired"}
+state = {"token": "u1.access0", "refresh": "u1.refresh0", "valid_refresh": ["u1.refresh0"],
+         "strict": STRICT, "n_refresh": 0, "next_id": 1000,
          "listings": {}, "fail_files": int(os.environ.get("MOCK_FAIL_FILE_UPLOADS", "0")),
          "expire_first": os.environ.get("MOCK_EXPIRE_FIRST") == "1", "calls": []}
 
@@ -74,15 +87,35 @@ class H(BaseHTTPRequestHandler):
         state["calls"].append(f"{method} {p}")
         if p == "/v3/public/oauth/token" and method == "POST":
             f = {k: v[0] for k, v in urllib.parse.parse_qs(raw.decode()).items()}
-            if f.get("refresh_token") != state["refresh"] or f.get("client_id") != "testkey":
-                return self.send(400, {"error": "invalid_grant"})
+            if self.headers.get("x-api-key") != KEY:
+                return self.send(403, {"error": "invalid_api_key", "error_description": "Invalid API key"})
+            if f.get("client_id") != "testkey" or f.get("refresh_token") not in state["valid_refresh"]:
+                return self.send(400, {"error": "invalid_grant",
+                                       "error_description": "Refresh token is invalid or expired"})
             state["n_refresh"] += 1
             state["token"] = f"u1.access{state['n_refresh']}"
             state["refresh"] = f"u1.refresh{state['n_refresh']}"
+            if STRICT:
+                state["valid_refresh"] = [state["refresh"]]  # the used one is revoked
+            else:
+                state["valid_refresh"].append(state["refresh"])
             return self.send(200, {"access_token": state["token"], "refresh_token": state["refresh"],
                                    "expires_in": 3600, "token_type": "Bearer"})
         if p == "/_mock/state":
             return self.send(200, {k: v for k, v in state.items()})
+        if p == "/_mock/seed" and method == "POST":
+            d = json.loads(raw)
+            lid = state["next_id"]
+            state["next_id"] += 1
+            state["listings"][lid] = {
+                "listing_id": lid, "state": d.get("state", "draft"), "title": d["title"],
+                "type": d.get("type", "download"), "tags": [], "price": 4.5,
+                "images": [{"listing_image_id": i + 1, "rank": i + 1, "alt_text": "", "filename": f"seed{i}.jpg"}
+                           for i in range(d.get("images", 0))],
+                "files": [{"listing_file_id": i + 1, "filename": n, "rank": i + 1}
+                          for i, n in enumerate(d.get("files", []))],
+                "url": f"https://www.etsy.com/listing/{lid}/mock"}
+            return self.send(201, {"listing_id": lid})
         if not self.authed():
             return
         A = "/v3/application"
@@ -90,8 +123,15 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"user_id": 1, "shop_id": 42})
         m = re.fullmatch(A + r"/shops/42/listings", p)
         if m and method == "GET":
-            res = [l for l in state["listings"].values() if l["state"] == q.get("state", ["active"])[0]]
-            return self.send(200, {"count": len(res), "results": res})
+            # getListingsByShop: state=active (default) | draft | inactive | sold_out | expired.
+            # Like Etsy, titles come back HTML-escaped and without images/files.
+            want = q.get("state", ["active"])[0]
+            if want not in STATES:
+                return self.send(400, {"error": f"invalid state {want}"})
+            limit, offset = int(q.get("limit", ["25"])[0]), int(q.get("offset", ["0"])[0])
+            res = [dict({k: v for k, v in l.items() if k not in ("images", "files")}, title=html.escape(l["title"]))
+                   for l in sorted(state["listings"].values(), key=lambda l: l["listing_id"]) if l["state"] == want]
+            return self.send(200, {"count": len(res), "results": res[offset:offset + limit]})
         if m and method == "POST":
             d = self.parsed(raw)
             for k in ("quantity", "title", "description", "price", "who_made", "when_made", "taxonomy_id"):
@@ -117,7 +157,9 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {k: v for k, v in L.items() if k not in ("images", "files")})
         m = re.fullmatch(A + r"/listings/(\d+)", p)
         if m and method == "GET":
-            L = state["listings"][int(m.group(1))]
+            L = state["listings"].get(int(m.group(1)))
+            if not L:
+                return self.send(404, {"error": "listing not found"})
             out = {k: v for k, v in L.items() if k != "files"}
             if "Images" not in ",".join(q.get("includes", [])):
                 out.pop("images")

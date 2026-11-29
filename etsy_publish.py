@@ -5,46 +5,48 @@ etsy_publish.py - publish NoBoredGames listing zips LIVE on Etsy (Open API v3).
 Built to run inside a Claude Code cloud scheduled task:
   * x-api-key (keystring:shared_secret) is a cloud-environment NETWORK SECRET that the
     agent proxy attaches to requests for api.etsy.com, so it never enters the session.
-  * Etsy rotates the refresh token on every refresh, so the current one is kept
-    ENCRYPTED (openssl AES-256, passphrase in $ETSY_STATE_KEY) in a PRIVATE state repo,
-    committed and pushed right after each refresh. It is decrypted only in memory.
-  * published.json (which zip became which listing, step by step) lives in the same repo,
-    so reruns resume half-finished listings and never publish a zip twice.
+  * The refresh token comes from $ETSY_REFRESH_TOKEN. Each run refreshes once and keeps the
+    access token in memory only. Nothing is written anywhere. If Etsy hands back a different
+    refresh token, it is ignored (with a warning): see the README's "Test token rotation".
+  * Etsy itself is the record of what was published: before creating a draft, the shop's
+    active and draft listings are searched for the same title (case-insensitive). An active
+    match is skipped; a draft match is resumed instead of duplicated.
 
 For each zip (layout: listing.json, files_to_upload/, listing_images/):
-  validate (the publish gate) -> createDraftListing (type=download) -> upload images with
-  alt text -> upload digital files -> verify counts -> state=active -> verify active.
+  validate (the publish gate) -> find by title or createDraftListing (type=download) -> upload
+  missing images with alt text -> upload missing digital files -> verify counts -> state=active
+  -> verify active.
 
 Environment (cloud environment variables):
-  ETSY_STATE_DIR           path of the private state repo clone          (required)
-  ETSY_STATE_KEY           passphrase for etsy_tokens.enc                 (required)
-  ETSY_KEYSTRING           your app keystring (the public client_id)      (required)
-  ETSY_SHOP_ID             numeric shop id                                (required)
-  ETSY_TAXONOMY_ID         seller taxonomy id for the listings            (required to publish)
-  ETSY_RETURN_POLICY_ID    optional
-  ETSY_BOOTSTRAP_REFRESH_TOKEN  a refresh token from a fresh OAuth login. Used when it differs
-                           from the last one seen, i.e. on first setup and after a re-login.
-                           Remove it from the environment after the first successful run.
-  ETSY_SHARED_SECRET       only for testing outside the cloud; normally the proxy adds x-api-key
-  ETSY_API_BASE            only for tests (mock server)
+  ETSY_KEYSTRING             your app keystring (the public client_id)          (required)
+  ETSY_SHOP_ID               numeric shop id                                    (required)
+  ETSY_REFRESH_TOKEN         refresh token from an Etsy OAuth login             (required)
+  ETSY_REFRESH_TOKEN_ISSUED  YYYY-MM-DD of that login; warns at 80+ days        (optional)
+  ETSY_TAXONOMY_ID           seller taxonomy id for the listings                (required to publish)
+  ETSY_RETURN_POLICY_ID      optional
+  ETSY_SHARED_SECRET         only for testing outside the cloud; normally the proxy adds x-api-key
+  ETSY_API_BASE              only for tests (mock server)
 
 Usage:
   python3 etsy_publish.py publish OUTDIR/*.zip [--draft-only] [--dry-run] [--max 7] [--report r.md]
   python3 etsy_publish.py check OUTDIR/*.zip       # validate only, no network
-  python3 etsy_publish.py whoami                   # test credentials (also refreshes + saves token)
+  python3 etsy_publish.py whoami                   # test credentials
   python3 etsy_publish.py taxonomy "Party Games"   # find a taxonomy id
+  python3 etsy_publish.py token-test               # one-time: does Etsy invalidate a used refresh token?
 
-Standard library only (Python 3.9+), plus the openssl and git command-line tools.
+A small progress file (publish_progress.json) is kept next to the zips for reruns within a run.
+
+Standard library only (Python 3.9+).
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import json
 import mimetypes
 import os
 import re
-import subprocess
 import sys
 import tempfile
 import time
@@ -53,7 +55,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
-from datetime import datetime, timezone
+from datetime import date, datetime
 from pathlib import Path
 
 API_BASE = os.environ.get("ETSY_API_BASE", "https://api.etsy.com").rstrip("/")
@@ -70,10 +72,20 @@ WHO_MADE = {"i_did", "someone_else", "collective"}
 WHEN_MADE = {"made_to_order", "2020_2026", "2020_2025", "2010_2019", "2007_2009", "before_2007"}
 MAX_FILE_BYTES = 20 * 1024 * 1024
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+TOKEN_WARN_DAYS = 80          # Etsy refresh tokens last 90 days
+PROGRESS_FILE = "publish_progress.json"
+
+WARNINGS: list[str] = []      # surfaced at the top of the report
 
 
 def log(msg: str) -> None:
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def warn(msg: str) -> None:
+    if msg not in WARNINGS:
+        WARNINGS.append(msg)
+        log(f"WARNING: {msg}")
 
 
 def env(name: str, required: bool = True) -> str | None:
@@ -81,10 +93,6 @@ def env(name: str, required: bool = True) -> str | None:
     if required and not v:
         sys.exit(f"environment variable {name} is not set (see the README's cloud environment setup)")
     return v or None
-
-
-def sha256_bytes(b: bytes) -> str:
-    return hashlib.sha256(b).hexdigest()
 
 
 def sha256_file(path: Path) -> str:
@@ -95,81 +103,10 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-# --------------------------------------------------------------------------- state repo
-
-class TokenPersistError(RuntimeError):
-    pass
-
-
-class StateRepo:
-    """Encrypted token + publish state in a private git repo clone."""
-
-    TOKENS = "etsy_tokens.enc"
-    STATE = "published.json"
-
-    def __init__(self, path: str, passphrase: str):
-        self.dir = Path(path)
-        if not (self.dir / ".git").exists():
-            sys.exit(f"ETSY_STATE_DIR={path} is not a git clone of the private state repo")
-        self.passphrase = passphrase
-
-    # ---- crypto (openssl so the format is portable and auditable)
-    def _openssl(self, args: list[str], data: bytes) -> bytes:
-        e = dict(os.environ, NBG_PASS=self.passphrase)
-        r = subprocess.run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-md", "sha256",
-                            *args, "-pass", "env:NBG_PASS"], input=data, capture_output=True, env=e)
-        if r.returncode != 0:
-            raise RuntimeError("openssl failed (wrong ETSY_STATE_KEY or corrupt etsy_tokens.enc)")
-        return r.stdout
-
-    def read_tokens(self) -> dict:
-        p = self.dir / self.TOKENS
-        if not p.exists():
-            return {}
-        return json.loads(self._openssl(["-d"], p.read_bytes()))
-
-    def write_tokens(self, tokens: dict) -> None:
-        blob = self._openssl(["-salt"], json.dumps(tokens).encode())
-        tmp = self.dir / (self.TOKENS + ".tmp")
-        tmp.write_bytes(blob)
-        os.replace(tmp, self.dir / self.TOKENS)
-        self.commit_and_push([self.TOKENS], "Rotate Etsy token", must_push=True)
-
-    # ---- publish state (not secret)
-    def read_state(self) -> dict:
-        p = self.dir / self.STATE
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
-
-    def write_state(self, state: dict) -> None:
-        tmp = self.dir / (self.STATE + ".tmp")
-        tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self.dir / self.STATE)
-
-    # ---- git
-    def _git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "-C", str(self.dir), *args], capture_output=True, text=True, check=check)
-
-    def commit_and_push(self, files: list[str], msg: str, must_push: bool = False) -> bool:
-        self._git("add", *files)
-        if self._git("diff", "--cached", "--quiet", check=False).returncode == 0:
-            return True  # nothing changed
-        self._git("commit", "-q", "-m", msg)
-        for attempt in range(4):
-            r = self._git("-c", "push.negotiate=true", "push", "-q", "origin", "HEAD", check=False)
-            if r.returncode == 0:
-                return True
-            log(f"state repo push failed (attempt {attempt + 1}): {r.stderr.strip()[:200]}")
-            self._git("pull", "-q", "--rebase", "origin", self._branch(), check=False)
-            time.sleep(3 * (attempt + 1))
-        if must_push:
-            raise TokenPersistError(
-                "the rotated Etsy refresh token could not be pushed to the state repo. It is committed in "
-                f"{self.dir} in this session only. Stop now: push that repo by hand from this session "
-                "(git -C <state dir> push) before it ends, or Etsy will need a fresh OAuth login.")
-        return False
-
-    def _branch(self) -> str:
-        return self._git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or "main"
+def norm_title(t: str) -> str:
+    """Comparison key for titles: Etsy returns HTML entities (&amp; &#39;), so unescape,
+    collapse whitespace and ignore case."""
+    return " ".join(html.unescape(t or "").split()).casefold()
 
 
 # --------------------------------------------------------------------------- kit
@@ -289,6 +226,7 @@ def validate(kit: Kit, banned: list[str] = BANNED) -> list[str]:
     return errs
 
 
+
 # --------------------------------------------------------------------------- API
 
 class EtsyError(Exception):
@@ -298,36 +236,69 @@ class EtsyError(Exception):
         self.body = body
 
 
+class AuthError(RuntimeError):
+    """The refresh token was refused. Stops the run; never retried in a loop."""
+
+
+INVALID_GRANT_MSG = (
+    "Etsy token refresh failed with invalid_grant: the refresh token in ETSY_REFRESH_TOKEN expired or "
+    "was revoked. Do a fresh Etsy OAuth login, then put the new refresh token in ETSY_REFRESH_TOKEN and "
+    "the login date in ETSY_REFRESH_TOKEN_ISSUED. If this happens soon after a successful run, Etsy "
+    "probably rotates refresh tokens (each refresh invalidates the one used), and we need a writable "
+    "token store after all (see the README).")
+
+
+def token_age_days() -> int | None:
+    issued = env("ETSY_REFRESH_TOKEN_ISSUED", required=False)
+    if not issued:
+        return None
+    try:
+        return (date.today() - date.fromisoformat(issued)).days
+    except ValueError:
+        warn("ETSY_REFRESH_TOKEN_ISSUED is not a YYYY-MM-DD date, so token age can't be checked")
+        return None
+
+
+def check_token_age() -> None:
+    age = token_age_days()
+    if age is None:
+        if not env("ETSY_REFRESH_TOKEN_ISSUED", required=False):
+            log("note: ETSY_REFRESH_TOKEN_ISSUED is not set, so there is no early warning before the "
+                "refresh token's 90-day expiry")
+        return
+    if age >= TOKEN_WARN_DAYS:
+        warn(f"the Etsy refresh token is {age} days old (Etsy refresh tokens expire after 90 days). "
+             "Do a fresh Etsy OAuth login now and update ETSY_REFRESH_TOKEN and ETSY_REFRESH_TOKEN_ISSUED "
+             "in the cloud environment, or publishing will stop.")
+
+
 class Etsy:
-    def __init__(self, repo: StateRepo, dry_run: bool = False):
-        self.repo = repo
+    def __init__(self, dry_run: bool = False):
         self.dry_run = dry_run
         self.keystring = env("ETSY_KEYSTRING")
         self.shop_id = env("ETSY_SHOP_ID")
+        self.refresh_token = None if dry_run else env("ETSY_REFRESH_TOKEN")
         secret = env("ETSY_SHARED_SECRET", required=False)
         # In the cloud the agent proxy adds x-api-key from the network secret; we send none.
         self.api_key = f"{self.keystring}:{secret}" if secret else None
         self.access_token: str | None = None
         self.expires_at = 0.0
+        # A refresh token Etsy returned this run. Memory only: used solely if this same run has to
+        # refresh again (an access token lasts an hour), never saved or printed.
+        self._returned_refresh: str | None = None
+        self.refreshes = 0
 
     # ---- auth
-    def _pick_refresh_token(self) -> tuple[str, dict]:
-        tokens = self.repo.read_tokens()
-        boot = env("ETSY_BOOTSTRAP_REFRESH_TOKEN", required=False)
-        if boot and sha256_bytes(boot.encode()) != tokens.get("bootstrap_sha"):
-            log("using ETSY_BOOTSTRAP_REFRESH_TOKEN (new OAuth login)")
-            return boot, {"bootstrap_sha": sha256_bytes(boot.encode())}
-        if not tokens.get("refresh_token"):
-            sys.exit("no Etsy token yet: set ETSY_BOOTSTRAP_REFRESH_TOKEN in the cloud environment "
-                     "for the first run (see README)")
-        return tokens["refresh_token"], {"bootstrap_sha": tokens.get("bootstrap_sha")}
-
-    def refresh(self) -> None:
-        refresh_token, meta = self._pick_refresh_token()
+    def refresh(self, refresh_token: str | None = None) -> dict:
+        """Exchange a refresh token for an access token (kept in memory). Returns
+        {"returned_new_refresh_token": bool}; never returns or prints a token."""
+        if self.refreshes == 0:
+            check_token_age()
+        rt = refresh_token or self._returned_refresh or self.refresh_token
         log("refreshing Etsy access token")
         body = urllib.parse.urlencode({"grant_type": "refresh_token", "client_id": self.keystring,
-                                       "refresh_token": refresh_token}).encode()
-        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+                                       "refresh_token": rt}).encode()
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}
         if self.api_key:
             headers["x-api-key"] = self.api_key
         req = urllib.request.Request(f"{API_BASE}/v3/public/oauth/token", data=body, method="POST",
@@ -336,17 +307,31 @@ class Etsy:
             with urllib.request.urlopen(req, timeout=60) as r:
                 tok = json.loads(r.read())
         except urllib.error.HTTPError as e:
-            raise EtsyError(e.code, e.read().decode("utf-8", "replace"),
-                            "token refresh failed. If this says invalid_grant, the refresh token expired or "
-                            "was revoked: log in to Etsy OAuth again and put the new refresh token in "
-                            "ETSY_BOOTSTRAP_REFRESH_TOKEN")
+            raw = e.read().decode("utf-8", "replace")
+            try:
+                j = json.loads(raw)
+                detail = " ".join(str(j.get(k, "")) for k in ("error", "error_description")).strip()
+            except ValueError:
+                detail = raw[:200]
+            if "invalid_grant" in raw:
+                age = token_age_days()
+                raise AuthError(INVALID_GRANT_MSG + (f" (ETSY_REFRESH_TOKEN_ISSUED says the token is "
+                                                     f"{age} days old.)" if age is not None else ""))
+            if e.code == 403 and "api key" in raw.lower():
+                raise AuthError("Etsy token refresh failed: the x-api-key network secret for api.etsy.com "
+                                "is missing or wrong in the cloud environment")
+            raise AuthError(f"Etsy token refresh failed: HTTP {e.code}: {detail}")
+        self.refreshes += 1
         self.access_token = tok["access_token"]
         self.expires_at = time.time() + int(tok.get("expires_in", 3600))
-        new_refresh = tok.get("refresh_token") or refresh_token
-        # Persist BEFORE doing anything else: if Etsy revoked the old one, this is the only copy.
-        self.repo.write_tokens({"refresh_token": new_refresh, "bootstrap_sha": meta["bootstrap_sha"],
-                                "updated": datetime.now(timezone.utc).isoformat(timespec="seconds")})
-        log("rotated refresh token saved to the state repo")
+        new = tok.get("refresh_token")
+        changed = bool(new) and new != rt
+        if changed:
+            warn("Etsy returned a different refresh token than the one used; it was ignored (not saved). "
+                 "This may mean Etsy rotates refresh tokens. If the next run fails with invalid_grant, "
+                 "see the README's \"Test token rotation\".")
+            self._returned_refresh = new
+        return {"returned_new_refresh_token": changed}
 
     def _token(self) -> str:
         if not self.access_token or time.time() > self.expires_at - 120:
@@ -395,7 +380,7 @@ class Etsy:
                                                   "is missing or wrong in the cloud environment)")
                 if e.code == 429 or e.code >= 500:
                     if method == "POST" and e.code >= 500 and attempt >= 1:
-                        raise EtsyError(e.code, body, what)  # may have succeeded; resume logic will check
+                        raise EtsyError(e.code, body, what)  # may have succeeded; a rerun resumes
                     wait = float(e.headers.get("retry-after") or delay)
                     log(f"{what}: HTTP {e.code}, retrying in {wait:.0f}s")
                     time.sleep(wait)
@@ -494,17 +479,97 @@ def find_taxonomy(nodes, name: str):
 
 # --------------------------------------------------------------------------- publish
 
-def publish_one(api: Etsy, kit: Kit, state: dict, save, draft_only: bool, live_titles: set[str]) -> dict:
-    rec = state.setdefault(kit.sha, {"zip": kit.zip_path.name, "title": kit.listing["title"]})
-    L = kit.listing
+class ShopIndex:
+    """The shop's active and draft listings by normalized title: Etsy is the source of truth."""
 
-    if rec.get("state") == "active":
-        return {"result": "skipped", "why": "already published", **rec}
-    if not rec.get("listing_id") and L["title"].strip().lower() in live_titles:
-        return {"result": "skipped", "why": "an active listing with this exact title already exists"}
+    def __init__(self, api: Etsy | None):
+        self.active: dict[str, dict] = {}
+        self.drafts: dict[str, list[dict]] = {}
+        if api is None:  # dry run: no network
+            return
+        for x in api.shop_listings("active"):
+            self.active[norm_title(x.get("title"))] = x
+        for x in api.shop_listings("draft"):
+            self.drafts.setdefault(norm_title(x.get("title")), []).append(x)
+        log(f"shop has {len(self.active)} active and {sum(map(len, self.drafts.values()))} draft listings")
+
+    def draft_for(self, title: str) -> dict | None:
+        hits = sorted(self.drafts.get(norm_title(title), []), key=lambda x: x["listing_id"])
+        if len(hits) > 1:
+            warn(f"{len(hits)} drafts titled {title!r} exist on Etsy (ids "
+                 f"{', '.join(str(h['listing_id']) for h in hits)}); resuming the newest. "
+                 "Delete the others in Shop Manager.")
+        return hits[-1] if hits else None
+
+    def mark_active(self, title: str, listing: dict) -> None:
+        self.active[norm_title(title)] = listing
+        self.drafts.pop(norm_title(title), None)
+
+
+class Progress:
+    """publish_progress.json next to the zips: which zip became which listing, for reruns within a run.
+    Etsy remains the source of truth; this only remembers listing ids."""
+
+    def __init__(self, folder: Path, enabled: bool):
+        self.path = folder / PROGRESS_FILE
+        self.enabled = enabled
+        self.data: dict = {}
+        if enabled and self.path.exists():
+            try:
+                self.data = json.loads(self.path.read_text(encoding="utf-8"))
+            except ValueError:
+                log(f"ignoring unreadable {self.path.name}")
+
+    def rec(self, kit: Kit) -> dict:
+        return self.data.setdefault(kit.sha, {"zip": kit.zip_path.name, "title": kit.listing["title"]})
+
+    def save(self) -> None:
+        if not self.enabled:
+            return
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+
+def publish_one(api: Etsy, kit: Kit, shop: ShopIndex, progress: Progress, draft_only: bool) -> dict:
+    L = kit.listing
+    rec = progress.rec(kit)
+    lid = rec.get("listing_id")
+    resumed = False
+
+    # 0. where is this listing on Etsy? (progress file first, then the shop's listings by title)
+    if lid and not api.dry_run:
+        try:
+            cur = api.get_listing(lid)
+        except EtsyError as e:
+            if e.status != 404:
+                raise
+            cur = None
+        if cur and cur.get("state") == "active":
+            rec["state"], rec["url"] = "active", cur.get("url") or rec.get("url")
+            progress.save()
+            return {"result": "skipped", "why": "already published (earlier in this run)", **rec}
+        if not cur or cur.get("state") != "draft":
+            lid = None
+            rec.pop("listing_id", None)
+    if not lid:
+        live = shop.active.get(norm_title(L["title"]))
+        if live:
+            return {"result": "skipped", "listing_id": live.get("listing_id"), "url": live.get("url"),
+                    "why": "an active listing with this exact title already exists"}
+        d = shop.draft_for(L["title"])
+        if d:
+            lid = d["listing_id"]
+            resumed = True
+            log(f"  resuming existing draft {lid} found by title")
+            if d.get("type") and d.get("type") != "download":
+                api.update_listing(lid, {"type": "download"}, "set type=download")
+    else:
+        resumed = True
+        log(f"  resuming draft {lid} from {PROGRESS_FILE}")
 
     # 1. draft
-    if not rec.get("listing_id"):
+    if not lid:
         taxonomy_id = env("ETSY_TAXONOMY_ID", required=False)
         if not taxonomy_id:
             raise RuntimeError("set ETSY_TAXONOMY_ID (run: etsy_publish.py taxonomy \"Party Games\")")
@@ -519,26 +584,28 @@ def publish_one(api: Etsy, kit: Kit, state: dict, save, draft_only: bool, live_t
         if rp:
             payload["return_policy_id"] = int(rp)
         r = api.create_draft(payload)
-        rec["listing_id"] = r["listing_id"]
-        rec["state"] = "draft"
-        rec["created"] = datetime.now().isoformat(timespec="seconds")
-        save()
-        log(f"  draft {rec['listing_id']} created")
+        lid = r["listing_id"]
+        log(f"  draft {lid} created")
         if r.get("type") and r.get("type") != "download":
-            api.update_listing(rec["listing_id"], {"type": "download"}, "set type=download")
-    lid = rec["listing_id"]
+            api.update_listing(lid, {"type": "download"}, "set type=download")
+    rec.update({"listing_id": lid, "state": "draft"})
+    rec.setdefault("created", datetime.now().isoformat(timespec="seconds"))
+    progress.save()
 
-    # 2. images (resume from the count already on Etsy)
-    on_etsy = 0 if api.dry_run else len(api.get_listing(lid).get("images") or [])
+    # 2. images: upload each rank that Etsy doesn't have yet
+    have_ranks: set[int] = set()
+    if not api.dry_run:
+        imgs = api.get_listing(lid).get("images") or []
+        have_ranks = {int(i.get("rank") or 0) for i in imgs}
+        if 0 in have_ranks or len(have_ranks) < len(imgs):  # no usable ranks: fall back to the count
+            have_ranks = set(range(1, len(imgs) + 1))
     for i, im in enumerate(L["images"]):
-        if i < on_etsy:
+        if i + 1 in have_ranks:
             continue
         api.upload_image(lid, kit.path(im["file"]), rank=i + 1, alt=im.get("alt_text", ""))
         log(f"  image {i + 1}/{len(L['images'])} uploaded")
-    rec["images"] = len(L["images"])
-    save()
 
-    # 3. digital files
+    # 3. digital files: upload each file name that Etsy doesn't have yet
     have = set() if api.dry_run else {f.get("filename") for f in api.get_files(lid).get("results", [])}
     for i, f in enumerate(L["files"]):
         p = kit.path(f)
@@ -546,8 +613,6 @@ def publish_one(api: Etsy, kit: Kit, state: dict, save, draft_only: bool, live_t
             continue
         api.upload_file(lid, p, rank=i + 1)
         log(f"  file {p.name} uploaded")
-    rec["files"] = len(L["files"])
-    save()
 
     # 4. verify before going live
     if not api.dry_run:
@@ -555,15 +620,16 @@ def publish_one(api: Etsy, kit: Kit, state: dict, save, draft_only: bool, live_t
         n_files = len(api.get_files(lid).get("results", []))
         if n_img < len(L["images"]) or n_files < len(L["files"]):
             raise RuntimeError(f"Etsy shows {n_img} images / {n_files} files, expected "
-                               f"{len(L['images'])} / {len(L['files'])}; left as draft")
+                               f"{len(L['images'])} / {len(L['files'])}; left as draft {lid}")
 
+    if resumed:
+        rec["resumed"] = True
     if draft_only:
         return {"result": "draft", **rec}
 
     # 5. publish
-    r = api.update_listing(lid, {"state": "active"}, "publish (state=active)")
+    api.update_listing(lid, {"state": "active"}, "publish (state=active)")
     if api.dry_run:
-        state.pop(kit.sha, None)
         return {"result": "would-publish", **rec}
     final = api.get_listing(lid)
     if final.get("state") != "active":
@@ -571,78 +637,91 @@ def publish_one(api: Etsy, kit: Kit, state: dict, save, draft_only: bool, live_t
     rec["state"] = "active"
     rec["url"] = final.get("url") or f"https://www.etsy.com/listing/{lid}"
     rec["published"] = datetime.now().isoformat(timespec="seconds")
-    save()
+    progress.save()
+    shop.mark_active(L["title"], final)
     return {"result": "published", **rec}
 
 
-def open_repo() -> StateRepo:
-    return StateRepo(env("ETSY_STATE_DIR"), env("ETSY_STATE_KEY"))
-
-
 def cmd_publish(args) -> int:
-    repo = open_repo()
-    api = Etsy(repo, dry_run=args.dry_run)
+    api = Etsy(dry_run=args.dry_run)
     zips = sorted({Path(z).resolve() for z in args.zips if Path(z).is_file()})
     if not zips:
         log("no zips found; nothing to do")
         return 0
-    state = repo.read_state()
-    save = lambda: repo.write_state(state)  # noqa: E731
+    progress = Progress(zips[0].parent, enabled=not args.dry_run)
 
-    live_titles: set[str] = set()
-    if not args.dry_run:
-        api.refresh()  # rotate + persist the token first, before touching any listing
-        live_titles = {x["title"].strip().lower() for x in api.shop_listings("active")}
-
-    results, published = [], 0
+    results: list[dict] = []
     try:
-        for z in zips:
-            log(z.name)
-            if published >= args.max:
-                results.append({"zip": z.name, "result": "skipped", "why": f"--max {args.max} reached"})
-                continue
-            with tempfile.TemporaryDirectory() as td:
-                try:
-                    kit = Kit(z, Path(td))
-                except Exception as e:
-                    results.append({"zip": z.name, "result": "rejected", "why": f"unreadable kit: {e}"})
-                    continue
-                errs = validate(kit)
-                if errs:
-                    for e in errs:
-                        log(f"  REJECTED: {e}")
-                    results.append({"zip": z.name, "title": kit.listing.get("title"),
-                                    "result": "rejected", "why": "; ".join(errs)})
-                    continue
-                try:
-                    r = publish_one(api, kit, state, save, args.draft_only, live_titles)
-                    r.setdefault("zip", z.name)
-                    results.append(r)
-                    if r["result"] in ("published", "would-publish"):
-                        published += 1
-                        live_titles.add(kit.listing["title"].strip().lower())
-                        log(f"  LIVE: {r.get('url')}")
-                    else:
-                        log(f"  {r['result']}: {r.get('why', '')}")
-                except TokenPersistError:
-                    raise
-                except Exception as e:
-                    log(f"  FAILED: {e}")
-                    results.append({"zip": z.name, "title": kit.listing.get("title"), "result": "failed",
-                                    "why": str(e), "listing_id": state.get(kit.sha, {}).get("listing_id")})
-            if not args.dry_run:
-                repo.commit_and_push([StateRepo.STATE], f"Publish state: {z.name}")
-    finally:
         if not args.dry_run:
-            repo.commit_and_push([StateRepo.STATE], "Publish state")
-        write_report(results, args.report)
+            api.refresh()  # the one refresh for this run
+        shop = ShopIndex(None if args.dry_run else api)
+    except AuthError as e:
+        log(f"ERROR: {e}")
+        write_report(results, args.report, error=str(e))
+        return 2
+
+    published, run_titles = 0, set()
+    for z in zips:
+        log(z.name)
+        if published >= args.max:
+            results.append({"zip": z.name, "result": "skipped", "why": f"--max {args.max} reached"})
+            continue
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                kit = Kit(z, Path(td))
+            except Exception as e:
+                results.append({"zip": z.name, "result": "rejected", "why": f"unreadable kit: {e}"})
+                continue
+            errs = validate(kit)
+            if errs:
+                for e in errs:
+                    log(f"  REJECTED: {e}")
+                results.append({"zip": z.name, "title": kit.listing.get("title"),
+                                "result": "rejected", "why": "; ".join(errs)})
+                continue
+            key = norm_title(kit.listing["title"])
+            if key in run_titles:
+                results.append({"zip": z.name, "title": kit.listing["title"], "result": "skipped",
+                                "why": "another zip in this batch has the same title"})
+                log("  skipped: duplicate title in this batch")
+                continue
+            run_titles.add(key)
+            try:
+                r = publish_one(api, kit, shop, progress, args.draft_only)
+                r.setdefault("zip", z.name)
+                r.setdefault("title", kit.listing["title"])
+                results.append(r)
+                if r["result"] in ("published", "would-publish"):
+                    published += 1
+                    log(f"  LIVE{' (resumed draft)' if r.get('resumed') else ''}: {r.get('url')}")
+                else:
+                    log(f"  {r['result']}: {r.get('why', '')}")
+            except AuthError as e:
+                log(f"ERROR: {e}")
+                results.append({"zip": z.name, "title": kit.listing.get("title"), "result": "failed",
+                                "why": str(e)})
+                write_report(results, args.report, error=str(e))
+                return 2
+            except Exception as e:
+                log(f"  FAILED: {e}")
+                results.append({"zip": z.name, "title": kit.listing.get("title"), "result": "failed",
+                                "why": str(e), "listing_id": progress.rec(kit).get("listing_id")})
+    write_report(results, args.report)
     return 1 if any(r["result"] in ("failed", "rejected") for r in results) else 0
 
 
-def write_report(results: list[dict], path: str | None) -> None:
+def write_report(results: list[dict], path: str | None, error: str | None = None) -> None:
     lines = [f"# Etsy publish report - {datetime.now():%Y-%m-%d %H:%M}", ""]
+    if error:
+        lines += [f"**ERROR:** {error}", ""]
+    if WARNINGS:
+        lines.append("## Warnings")
+        lines += [f"- WARNING: {w}" for w in WARNINGS]
+        lines.append("")
     for r in results:
         head = f"- **{r['result'].upper()}** - {r.get('title') or r['zip']}"
+        if r.get("resumed") and r["result"] in ("published", "draft", "would-publish"):
+            head += " (resumed an existing draft)"
         if r.get("url"):
             head += f" - {r['url']}"
         lines.append(head)
@@ -671,7 +750,7 @@ def cmd_check(args) -> int:
 
 
 def cmd_taxonomy(args) -> int:
-    hits = find_taxonomy(Etsy(open_repo()).taxonomy().get("results", []), args.name)
+    hits = find_taxonomy(Etsy().taxonomy().get("results", []), args.name)
     for tid, trail in hits:
         print(f"{tid}\t{trail}")
     if not hits:
@@ -680,8 +759,29 @@ def cmd_taxonomy(args) -> int:
 
 
 def cmd_whoami(args) -> int:
-    me = Etsy(open_repo()).me()
+    me = Etsy().me()
     print(json.dumps({k: me.get(k) for k in ("user_id", "shop_id")}, indent=2))
+    return 0
+
+
+def cmd_token_test(args) -> int:
+    """Refresh twice with the same ETSY_REFRESH_TOKEN. No token is printed or saved."""
+    api = Etsy()
+    first = api.refresh(api.refresh_token)
+    log("first refresh OK" + (" (Etsy returned a different refresh token)"
+                              if first["returned_new_refresh_token"] else " (same refresh token returned)"))
+    if args.wait:
+        log(f"waiting {args.wait}s before the second refresh")
+        time.sleep(args.wait)
+    try:
+        api.refresh(api.refresh_token)
+    except AuthError as e:
+        print("\nRESULT: FAIL. The second refresh with the same token was refused, so Etsy rotates refresh "
+              "tokens and the env-var design does not hold. ETSY_REFRESH_TOKEN is now dead: do a fresh OAuth "
+              f"login before the next run, and we need a writable token store.\n({e})")
+        return 1
+    print("\nRESULT: PASS. The second refresh with the same token succeeded, so Etsy does not invalidate a "
+          "used refresh token. The env-var design holds (re-login before the 90-day expiry).")
     return 0
 
 
@@ -703,8 +803,16 @@ def main() -> int:
     t.set_defaults(fn=cmd_taxonomy)
     w = sub.add_parser("whoami", help="test credentials")
     w.set_defaults(fn=cmd_whoami)
+    tt = sub.add_parser("token-test", help="one-time check: refresh twice with the same refresh token")
+    tt.add_argument("--wait", type=int, default=0, help="seconds to wait between the two refreshes")
+    tt.set_defaults(fn=cmd_token_test)
     args = ap.parse_args()
-    return args.fn(args)
+    try:
+        rc = args.fn(args)
+    except AuthError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        rc = 2
+    return rc
 
 
 if __name__ == "__main__":
