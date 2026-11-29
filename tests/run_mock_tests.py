@@ -219,12 +219,28 @@ def main():
     m = Mock(MOCK_NO_SHOPS_R="1")
     make_zip(d, "2026-12-03_winter-bingo.zip")
     rc, out = run(m, "whoami")
-    check("whoami: clear scope error, no traceback", rc == 2 and "lacks a required OAuth scope (shops_r)" in out
+    check("whoami: clear scope error, no traceback", rc == 2 and "lacks the OAuth scope shops_r (it has: listings_r listings_w)" in out
           and "Traceback" not in out, out)
     rc, out = run(m, "publish", str(d / "2026-12-03_winter-bingo.zip"), "--report", str(d / "r.md"))
     check("publish: exit 2 with the scope error in the report", rc == 2 and "etsy_login.py" in
           (d / "r.md").read_text() and "Traceback" not in out, out)
     check("only one token refresh (no pointless re-refresh)", m.state()["n_refresh"] == 2, m.state()["n_refresh"])
+    m.stop()
+
+    # 9. token has the scope but never reaches Etsy (header dropped): say so, don't blame the login
+    scenario("Authorization header dropped on the way to Etsy")
+    m = Mock(MOCK_STRIP_AUTH="1")
+    rc, out = run(m, "whoami")
+    check("whoami: blames the header, not the token's scopes", rc == 2 and "not reaching Etsy" in out
+          and "lacks the OAuth scope" not in out and "will not fix" in out and "Traceback" not in out, out)
+    m.stop()
+
+    # 10. Etsy doesn't report scopes: say both causes are possible
+    scenario("scope error when Etsy reports no scopes")
+    m = Mock(MOCK_NO_SHOPS_R="1", MOCK_SCOPE="")
+    rc, out = run(m, "whoami")
+    check("whoami: names both possible causes", rc == 2 and "can't tell" in out and "etsy_login.py" in out
+          and "Traceback" not in out, out)
     m.stop()
 
     print(f"\n{'ALL PASSED' if not FAILS else f'{len(FAILS)} FAILED: ' + ', '.join(FAILS)}")
