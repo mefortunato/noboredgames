@@ -44,7 +44,7 @@ Scheduled task "Etsy printable party games (weekly batch)"  (prompt = weekly_pro
    python3 etsy_publish.py taxonomy "Party Games"
    ```
    Put the taxonomy id into `ETSY_TAXONOMY_ID`.
-5. **Point the scheduled task at the environment.** Open the "Etsy printable party games (weekly batch)" task's settings and choose `NoBoredGames Etsy` as its environment. Its prompt is this repo's `weekly_prompt.md`. Make sure the task has the Google Drive and Google Sheets connectors. Without them it skips the catalog step and says so in the report.
+5. **Create the scheduled task in Claude Code** (claude.ai/code → Scheduled, not a chat scheduled task): name "Etsy printable party games (weekly batch)", environment `NoBoredGames Etsy`, repository `mefortunato/noboredgames`, weekly on Thursday at 10:43 PM America/New_York, prompt = this repo's `weekly_prompt.md`. Add the Claude Docs, Google Drive and Google Sheets connectors. Without Drive and Sheets, the run skips the catalog step and says so in the report. Then pause any older copy of the task.
 
 ## Test token rotation
 
