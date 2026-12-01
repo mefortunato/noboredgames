@@ -1,6 +1,6 @@
 # NoBoredGames
 
-The weekly Etsy batch runs as a **Claude Code cloud scheduled task** in its own cloud environment. Each Thursday night it builds seven printable party games, checks them, and publishes them **live** on Etsy through `etsy_publish.py`, with no human review.
+The weekly Etsy batch runs as a **Claude Code cloud scheduled task** in its own cloud environment. Each Thursday night it builds three printable party-game kits (two party, one sports), checks them, and publishes them **live** on Etsy through `etsy_publish.py`, with no human review.
 
 ```
 Scheduled task "Etsy printable party games (weekly batch)"  (prompt = weekly_prompt.md)
@@ -88,7 +88,7 @@ A token error (`invalid_grant`) means the refresh token expired (90 days) or was
 - **Publish gate.** A zip is never uploaded if it fails any of these checks: title ≤140 characters with basic characters only, exactly 13 unique tags of ≤20 characters each, a sane price, the AI-disclosure line, "digital download" wording, no HTML, 1–10 images, 1–5 valid PDFs under 20 MB, and for `sports-` zips the non-affiliation line plus a scan for league and event trademarks in the title, tags, alt text and file names.
 - **No duplicates.** It skips titles that are already active in the shop, resumes drafts with the same title rather than making new ones, and skips a second zip in the same batch that has the same title.
 - **Checked before going live.** It confirms the image and file counts on Etsy before switching a listing to active, and confirms the listing is active afterward.
-- **Cap per run.** `--max 7` limits how many listings go live in one run. Each listing costs Etsy's $0.20 fee.
+- **Cap per run.** `--max 3` limits how many listings go live in one run. Each listing costs Etsy's $0.20 fee.
 - **Credential rules in the prompt.** Claude calls Etsy only through this script and never prints environment variables.
 
 ## Files
